@@ -1,0 +1,124 @@
+name: Android Build
+
+# Runs only when you start it (Actions -> Run workflow).
+# Put the project .zip in the root of the repo (the newest one is used) and run it.
+# The APK is signed automatically. The first run creates signing.jks and saves it in the repo,
+# so every later build is signed with the same key and installs as an update.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find the project
+        run: |
+          ROOT=""; NAME=""
+          if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
+            ROOT=.; NAME=$(basename "$GITHUB_REPOSITORY")
+          else
+            SUB=$(find . -maxdepth 3 \( -name settings.gradle.kts -o -name settings.gradle \) \
+                  -not -path './_project/*' -not -path './.git/*' | head -1)
+            if [ -n "$SUB" ]; then
+              ROOT=$(dirname "$SUB"); NAME=$(basename "$(cd "$ROOT" && pwd)")
+            else
+              ZIP=$(ls -1 *.zip 2>/dev/null | sort -V | tail -1 || true)
+            fi
+          fi
+          if [ -z "$ROOT" ]; then
+            if [ -z "${ZIP:-}" ]; then
+              echo "::error::No Gradle project found: no settings.gradle(.kts) in the repo and no .zip in the root."
+              ls -la; exit 1
+            fi
+            echo "Unpacking $ZIP"
+            rm -rf _project; mkdir -p _project
+            unzip -q -o "$ZIP" -d _project
+            FOUND=$(find _project \( -name settings.gradle.kts -o -name settings.gradle \) | head -1)
+            if [ -z "$FOUND" ]; then
+              echo "::error::$ZIP has no settings.gradle(.kts) inside."; exit 1
+            fi
+            ROOT=$(dirname "$FOUND"); NAME=$(basename "$ZIP" .zip)
+          fi
+          # the app module: the folder with an Android application build file
+          APPDIR=$(grep -l "com.android.application" "$ROOT"/*/build.gradle.kts "$ROOT"/*/build.gradle 2>/dev/null | head -1 | xargs -r dirname)
+          APPMOD=$(basename "${APPDIR:-$ROOT/app}")
+          VER=$(grep -hm1 'versionName' "${APPDIR:-$ROOT/app}"/build.gradle* 2>/dev/null | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/' || true)
+          echo "Project root: $ROOT | module: $APPMOD | name: $NAME | version: ${VER:-?}"
+          { echo "ROOT=$ROOT"; echo "NAME=$NAME"; echo "APPMOD=$APPMOD"; echo "VER=${VER:-}"; } >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Accept Android SDK licences
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build release APK
+        run: |
+          cd "$ROOT"
+          if [ -x ./gradlew ]; then ./gradlew --no-daemon :$APPMOD:assembleRelease --stacktrace
+          else gradle --no-daemon :$APPMOD:assembleRelease --stacktrace; fi
+
+      # Makes signing.jks the first time and saves it in the repo; afterwards the same file is reused.
+      - name: Signing key (create once, then reuse)
+        run: |
+          if [ -f signing.jks ]; then
+            echo "Using the signing.jks that is already in the repo."
+          else
+            echo "No signing.jks yet: creating one and saving it in the repo."
+            keytool -genkeypair -keystore signing.jks -alias apk \
+              -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass apksigning -keypass apksigning \
+              -dname "CN=Matchbook, O=Personal, C=UA"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signing.jks
+            git commit -m "Add signing key"
+            git push origin HEAD
+          fi
+
+      - name: Sign and name the APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          APK=$(find "$ROOT" -path '*/build/outputs/apk/release/*.apk' | head -1)
+          if [ -z "$APK" ]; then echo "::error::No release APK was produced."; exit 1; fi
+          mkdir -p dist
+          OUT="dist/$NAME${VER:+-$VER}-${{ github.run_number }}.apk"
+          if "$BT/apksigner" verify "$APK" >/dev/null 2>&1; then
+            echo "Already signed by the project, keeping its signature."
+            cp "$APK" "$OUT"
+          else
+            "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+            "$BT/apksigner" sign --ks signing.jks --ks-key-alias apk \
+              --ks-pass pass:apksigning --key-pass pass:apksigning --out "$OUT" aligned.apk
+            "$BT/apksigner" verify --print-certs "$OUT"
+          fi
+          ls -l dist
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.NAME }}-${{ github.run_number }}
+          name: ${{ env.NAME }} (build ${{ github.run_number }})
+          files: dist/*.apk
